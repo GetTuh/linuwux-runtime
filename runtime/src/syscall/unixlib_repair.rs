@@ -37,6 +37,53 @@ static WINE_UNIXLIB_REPAIR_DONE: AtomicBool = AtomicBool::new(false);
 static WINE_UNIXLIB_REPAIR_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 static WINE_UNIXLIB_REPAIR_LOGGED: AtomicBool = AtomicBool::new(false);
 
+/// Bases of anonymous PE images already scanned and proven not to be the
+/// Reflex ntdll clone (their export table parsed and contains neither Wine
+/// data symbol). Without this, every retry re-parses the export table of
+/// every anonymous `MZ` image in the process — two `process_vm_readv` per
+/// exported name — which on a syscall storm is minutes of single-thread
+/// CPU. Open-addressed; 0 marks an empty slot (bases are page-aligned and
+/// never 0). A full table degrades gracefully to rescanning.
+const WINE_UNIXLIB_REPAIR_CHECKED_CAPACITY: usize = 32;
+static WINE_UNIXLIB_REPAIR_CHECKED: [AtomicU64; WINE_UNIXLIB_REPAIR_CHECKED_CAPACITY] =
+    [const { AtomicU64::new(0) }; WINE_UNIXLIB_REPAIR_CHECKED_CAPACITY];
+
+fn checked_base_slot(base: u64) -> usize {
+    ((base >> 12) & (WINE_UNIXLIB_REPAIR_CHECKED_CAPACITY as u64 - 1)) as usize
+}
+
+fn is_checked_base(base: u64) -> bool {
+    let start = checked_base_slot(base);
+    for offset in 0..WINE_UNIXLIB_REPAIR_CHECKED_CAPACITY {
+        let slot = (start + offset) & (WINE_UNIXLIB_REPAIR_CHECKED_CAPACITY - 1);
+        let existing = WINE_UNIXLIB_REPAIR_CHECKED[slot].load(Ordering::Acquire);
+        if existing == base {
+            return true;
+        }
+        if existing == 0 {
+            return false;
+        }
+    }
+    false
+}
+
+fn remember_checked_base(base: u64) {
+    let start = checked_base_slot(base);
+    for offset in 0..WINE_UNIXLIB_REPAIR_CHECKED_CAPACITY {
+        let slot = (start + offset) & (WINE_UNIXLIB_REPAIR_CHECKED_CAPACITY - 1);
+        let existing = WINE_UNIXLIB_REPAIR_CHECKED[slot].load(Ordering::Acquire);
+        if existing == base {
+            return;
+        }
+        if existing == 0 {
+            let _ = WINE_UNIXLIB_REPAIR_CHECKED[slot]
+                .compare_exchange(0, base, Ordering::AcqRel, Ordering::Acquire);
+            return;
+        }
+    }
+    // Table full: leave the base unchecked; it will be rescanned.
+}
+
 unsafe extern "C" {
     fn debug_log(message: *const core::ffi::c_char);
     fn debug_log_dec(prefix: *const core::ffi::c_char, value: u64);
@@ -66,8 +113,10 @@ pub(super) fn maybe_repair_wine_unixlib_exports() {
         return;
     }
     let mut repaired = 0usize;
-    for_each_anonymous_executable_pe_image(|base| {
-        repaired += repair_module_wine_unixlib_exports(base);
+    for_each_anonymous_executable_pe_image(|base| match repair_module_wine_unixlib_exports(base) {
+        RepairOutcome::Repaired(count) => repaired += count,
+        RepairOutcome::NotClone => remember_checked_base(base),
+        RepairOutcome::Pending => {}
     });
     if repaired > 0 {
         WINE_UNIXLIB_REPAIR_DONE.store(true, Ordering::Release);
@@ -93,6 +142,7 @@ fn for_each_anonymous_executable_pe_image(mut visit: impl FnMut(u64)) {
             && permissions[1] == b'w'
             && permissions[2] == b'x'
             && mapping.path.is_empty()
+            && !is_checked_base(mapping.start)
             && read_memory(mapping.start, &mut dos)
             && dos == *b"MZ"
         {
@@ -162,39 +212,67 @@ fn find_export_ordinal(base: u64, export: &ExportDirectory, name: &[u8]) -> Opti
 /// If `name`'s function-table entry in this module has been overwritten with
 /// a trampoline, restore it to the live value already sitting at the
 /// trampoline's own recorded destination (the real symbol's address in the
-/// genuine, loaded module). Returns `false`, harmlessly, if the name is
-/// absent or was never hooked as a trampoline in the first place.
-fn repair_named_export(base: u64, export: &ExportDirectory, name: &[u8]) -> bool {
+/// genuine, loaded module). Returns `(repaired, present)`: `false` for
+/// `repaired` if the name is absent or was never hooked as a trampoline,
+/// and `present` reports whether the name exists in the export table at
+/// all, so callers can tell a non-clone from a clone that is not hooked yet.
+fn repair_named_export(base: u64, export: &ExportDirectory, name: &[u8]) -> (bool, bool) {
     let Some(ordinal) = find_export_ordinal(base, export, name) else {
-        return false;
+        return (false, false);
     };
     let slot = base + u64::from(export.functions_rva) + u64::from(ordinal) * 4;
     let Some(function_rva) = read_u32(slot) else {
-        return false;
+        return (false, true);
     };
     let record = base + u64::from(function_rva);
     let Some(destination) = trampoline_destination(record) else {
-        return false;
+        return (false, true);
     };
     let Some(value) = crate::procmem::read_u64(destination) else {
-        return false;
+        return (false, true);
     };
-    write_u64(record, value)
+    (write_u64(record, value), true)
 }
 
-fn repair_module_wine_unixlib_exports(base: u64) -> usize {
+/// What a scan of one anonymous PE image found.
+enum RepairOutcome {
+    /// At least one target export was a trampoline and has been repaired.
+    Repaired(usize),
+    /// The image parsed as a PE but exports neither Wine data symbol, so it
+    /// can never be the Reflex ntdll clone. Remembered and never rescanned.
+    NotClone,
+    /// The image might still become the clone: its export directory did not
+    /// parse yet, or a target export exists but is not hooked. Re-checked
+    /// on a later scan.
+    Pending,
+}
+
+fn repair_module_wine_unixlib_exports(base: u64) -> RepairOutcome {
     let Some(export) = read_export_directory(base) else {
-        return 0;
+        return RepairOutcome::Pending;
     };
-    [WINE_UNIX_CALL_DISPATCHER_EXPORT, WINE_UNIXLIB_HANDLE_EXPORT]
-        .into_iter()
-        .filter(|name| repair_named_export(base, &export, name))
-        .count()
+    let mut repaired = 0usize;
+    let mut present = false;
+    for name in [WINE_UNIX_CALL_DISPATCHER_EXPORT, WINE_UNIXLIB_HANDLE_EXPORT] {
+        let (fixed, found) = repair_named_export(base, &export, name);
+        present |= found;
+        repaired += fixed as usize;
+    }
+    if repaired > 0 {
+        RepairOutcome::Repaired(repaired)
+    } else if present {
+        RepairOutcome::Pending
+    } else {
+        RepairOutcome::NotClone
+    }
 }
 
 #[cfg(all(test, not(miri)))]
 mod tests {
-    use super::{find_export_ordinal, read_export_directory, read_memory, repair_named_export};
+    use super::{
+        RepairOutcome, find_export_ordinal, read_export_directory, read_memory,
+        repair_module_wine_unixlib_exports, repair_named_export,
+    };
 
     /// A minimal PE image with a real export table, real memory backing it
     /// (`process_vm_readv`/`writev` validate against the process's actual
@@ -281,18 +359,41 @@ mod tests {
             None
         );
 
-        assert!(repair_named_export(image.base, &export, name));
+        assert!(repair_named_export(image.base, &export, name).0);
         let mut repaired = [0u8; 8];
         assert!(read_memory(image.base + 0x500, &mut repaired));
         assert_eq!(u64::from_le_bytes(repaired), 0xdead_beef_cafe_f00d);
 
         // Idempotent: once repaired, the slot no longer looks like a
         // trampoline, so a second pass is a harmless no-op.
-        assert!(!repair_named_export(image.base, &export, name));
+        assert!(!repair_named_export(image.base, &export, name).0);
     }
 
     // Same as above: goes through `super::mem`'s `process_vm_readv`-based
     // reads, which Miri doesn't emulate at all.
+    #[cfg(not(miri))]
+    #[test]
+    fn repair_module_classifies_clone_non_clone_and_pending() {
+        // Hooked target export: repaired.
+        let hooked = FakePeExport::new(b"__wine_unix_call_dispatcher", true);
+        assert!(matches!(
+            repair_module_wine_unixlib_exports(hooked.base),
+            RepairOutcome::Repaired(1)
+        ));
+        // Target export present but unhooked: pending, not remembered.
+        let unhooked = FakePeExport::new(b"__wine_unixlib_handle", false);
+        assert!(matches!(
+            repair_module_wine_unixlib_exports(unhooked.base),
+            RepairOutcome::Pending
+        ));
+        // No target exports at all: definitively not the clone.
+        let other = FakePeExport::new(b"SomeOtherExport", false);
+        assert!(matches!(
+            repair_module_wine_unixlib_exports(other.base),
+            RepairOutcome::NotClone
+        ));
+    }
+
     #[cfg(not(miri))]
     #[test]
     fn repair_leaves_an_unhooked_data_export_alone() {
@@ -300,7 +401,7 @@ mod tests {
         let image = FakePeExport::new(name, false);
         let export = read_export_directory(image.base).expect("export directory parses");
 
-        assert!(!repair_named_export(image.base, &export, name));
+        assert!(!repair_named_export(image.base, &export, name).0);
         let mut untouched = [0u8; 8];
         assert!(read_memory(image.base + 0x500, &mut untouched));
         assert_eq!(u64::from_le_bytes(untouched), 0xdead_beef_cafe_f00d);

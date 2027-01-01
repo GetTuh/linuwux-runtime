@@ -70,13 +70,11 @@ pub(super) fn maybe_repair_wine_unixlib_exports() {
         return;
     }
     let mut repaired = 0usize;
-    // No checked-base cache: `NotClone`/`Pending` are per-scan only, so a
-    // partially copied image or a reused base is rediscovered on the next
-    // retry. Binary search keeps the rescan cheap (see header).
+    // No checked-base cache, so a partially copied image or a reused base
+    // is rediscovered on the next retry. Binary search keeps the rescan
+    // cheap (see header).
     for_each_anonymous_executable_pe_image(|base| {
-        if let RepairOutcome::Repaired(count) = repair_module_wine_unixlib_exports(base) {
-            repaired += count;
-        }
+        repaired += repair_module_wine_unixlib_exports(base);
     });
     if repaired > 0 {
         WINE_UNIXLIB_REPAIR_DONE.store(true, Ordering::Release);
@@ -147,18 +145,31 @@ fn read_export_directory(base: u64) -> Option<ExportDirectory> {
 /// Binary search over the export name table, which the PE spec requires
 /// to be sorted in ascending (byte-wise) order. Each probe costs two
 /// `process_vm_readv` reads (entry + string), so a lookup is
-/// O(log name_count) instead of O(name_count). A failed probe read
-/// returns `None` — the caller rescans on the next retry, as with the
-/// old linear scan.
+/// O(log name_count) instead of O(name_count). An unreadable probe
+/// (entry or string) is skipped, as in the old linear scan, by
+/// searching both halves.
 fn find_export_ordinal(base: u64, export: &ExportDirectory, name: &[u8]) -> Option<u32> {
-    let mut low = 0u32;
-    let mut high = export.name_count; // exclusive
+    search_export_ordinal(base, export, name, 0, export.name_count)
+}
+
+fn search_export_ordinal(
+    base: u64,
+    export: &ExportDirectory,
+    name: &[u8],
+    mut low: u32,
+    mut high: u32, // exclusive
+) -> Option<u32> {
     while low < high {
         let index = low + (high - low) / 2;
-        let name_rva = read_u32(base + u64::from(export.names_rva) + u64::from(index) * 4)?;
+        let Some(name_rva) = read_u32(base + u64::from(export.names_rva) + u64::from(index) * 4)
+        else {
+            return search_export_ordinal(base, export, name, low, index)
+                .or_else(|| search_export_ordinal(base, export, name, index + 1, high));
+        };
         let mut candidate = [0u8; 40];
         if !read_memory(base + u64::from(name_rva), &mut candidate) {
-            return None;
+            return search_export_ordinal(base, export, name, low, index)
+                .or_else(|| search_export_ordinal(base, export, name, index + 1, high));
         }
         let length = candidate
             .iter()
@@ -183,66 +194,40 @@ fn find_export_ordinal(base: u64, export: &ExportDirectory, name: &[u8]) -> Opti
 /// If `name`'s function-table entry in this module has been overwritten with
 /// a trampoline, restore it to the live value already sitting at the
 /// trampoline's own recorded destination (the real symbol's address in the
-/// genuine, loaded module). Returns `(repaired, present)`: `false` for
-/// `repaired` if the name is absent or was never hooked as a trampoline,
-/// and `present` reports whether the name exists in the export table at
-/// all, so callers can tell a non-clone from a clone that is not hooked yet.
-fn repair_named_export(base: u64, export: &ExportDirectory, name: &[u8]) -> (bool, bool) {
+/// genuine, loaded module). Returns `false`, harmlessly, if the name is
+/// absent or was never hooked as a trampoline in the first place.
+fn repair_named_export(base: u64, export: &ExportDirectory, name: &[u8]) -> bool {
     let Some(ordinal) = find_export_ordinal(base, export, name) else {
-        return (false, false);
+        return false;
     };
     let slot = base + u64::from(export.functions_rva) + u64::from(ordinal) * 4;
     let Some(function_rva) = read_u32(slot) else {
-        return (false, true);
+        return false;
     };
     let record = base + u64::from(function_rva);
     let Some(destination) = trampoline_destination(record) else {
-        return (false, true);
+        return false;
     };
     let Some(value) = crate::procmem::read_u64(destination) else {
-        return (false, true);
+        return false;
     };
-    (write_u64(record, value), true)
+    write_u64(record, value)
 }
 
-/// What a scan of one anonymous PE image found.
-enum RepairOutcome {
-    /// At least one target export was a trampoline and has been repaired.
-    Repaired(usize),
-    /// The image parsed as a PE but exports neither Wine data symbol. Only
-    /// true for a *complete* export table — a partially copied image also
-    /// looks like this. Not cached: rescanned on every retry.
-    NotClone,
-    /// The image might still become the clone: its export directory did not
-    /// parse yet, or a target export exists but is not hooked. Re-checked
-    /// on a later scan.
-    Pending,
-}
-
-fn repair_module_wine_unixlib_exports(base: u64) -> RepairOutcome {
+fn repair_module_wine_unixlib_exports(base: u64) -> usize {
     let Some(export) = read_export_directory(base) else {
-        return RepairOutcome::Pending;
+        return 0;
     };
-    let mut repaired = 0usize;
-    let mut present = false;
-    for name in [WINE_UNIX_CALL_DISPATCHER_EXPORT, WINE_UNIXLIB_HANDLE_EXPORT] {
-        let (fixed, found) = repair_named_export(base, &export, name);
-        present |= found;
-        repaired += fixed as usize;
-    }
-    if repaired > 0 {
-        RepairOutcome::Repaired(repaired)
-    } else if present {
-        RepairOutcome::Pending
-    } else {
-        RepairOutcome::NotClone
-    }
+    [WINE_UNIX_CALL_DISPATCHER_EXPORT, WINE_UNIXLIB_HANDLE_EXPORT]
+        .into_iter()
+        .filter(|name| repair_named_export(base, &export, name))
+        .count()
 }
 
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::{
-        RepairOutcome, WINE_UNIXLIB_REPAIR_ATTEMPTS, WINE_UNIXLIB_REPAIR_DONE, find_export_ordinal,
+        WINE_UNIXLIB_REPAIR_ATTEMPTS, WINE_UNIXLIB_REPAIR_DONE, find_export_ordinal,
         maybe_repair_wine_unixlib_exports, read_export_directory, read_memory,
         repair_module_wine_unixlib_exports, repair_named_export,
     };
@@ -370,6 +355,7 @@ mod tests {
     #[cfg(not(miri))]
     #[test]
     fn repair_replaces_a_hooked_data_exports_trampoline_with_its_real_value() {
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let name = b"__wine_unix_call_dispatcher";
         let image = FakePeExport::new(name, true);
         let export = read_export_directory(image.base).expect("export directory parses");
@@ -380,14 +366,14 @@ mod tests {
             None
         );
 
-        assert!(repair_named_export(image.base, &export, name).0);
+        assert!(repair_named_export(image.base, &export, name));
         let mut repaired = [0u8; 8];
         assert!(read_memory(image.base + 0x500, &mut repaired));
         assert_eq!(u64::from_le_bytes(repaired), 0xdead_beef_cafe_f00d);
 
         // Idempotent: once repaired, the slot no longer looks like a
         // trampoline, so a second pass is a harmless no-op.
-        assert!(!repair_named_export(image.base, &export, name).0);
+        assert!(!repair_named_export(image.base, &export, name));
     }
 
     // Same as above: goes through `super::mem`'s `process_vm_readv`-based
@@ -395,24 +381,16 @@ mod tests {
     #[cfg(not(miri))]
     #[test]
     fn repair_module_classifies_clone_non_clone_and_pending() {
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         // Hooked target export: repaired.
         let hooked = FakePeExport::new(b"__wine_unix_call_dispatcher", true);
-        assert!(matches!(
-            repair_module_wine_unixlib_exports(hooked.base),
-            RepairOutcome::Repaired(1)
-        ));
+        assert_eq!(repair_module_wine_unixlib_exports(hooked.base), 1);
         // Target export present but unhooked: pending, not remembered.
         let unhooked = FakePeExport::new(b"__wine_unixlib_handle", false);
-        assert!(matches!(
-            repair_module_wine_unixlib_exports(unhooked.base),
-            RepairOutcome::Pending
-        ));
+        assert_eq!(repair_module_wine_unixlib_exports(unhooked.base), 0);
         // No target exports at all: definitively not the clone.
         let other = FakePeExport::new(b"SomeOtherExport", false);
-        assert!(matches!(
-            repair_module_wine_unixlib_exports(other.base),
-            RepairOutcome::NotClone
-        ));
+        assert_eq!(repair_module_wine_unixlib_exports(other.base), 0);
     }
 
     /// Multi-name image for binary-search / timing tests. Tables at fixed
@@ -554,10 +532,28 @@ mod tests {
     // Through `maybe_repair_wine_unixlib_exports` →
     // `for_each_anonymous_executable_pe_image` (RWX mappings). On 4c31ed2
     // the first scan caches the base, so the second scan never visits it.
+    // An unreadable name entry is skipped (as the old linear scan did),
+    // not fatal to the whole lookup.
+    #[cfg(not(miri))]
+    #[test]
+    fn binary_search_skips_an_unreadable_name() {
+        let names: [&[u8]; 5] = [b"Aaa", b"Bbb", b"Ccc", b"Ddd", b"Eee"];
+        let image = FakePeMultiExport::new(&names);
+        let export = read_export_directory(image.base).expect("export directory parses");
+        // Corrupt the middle entry to point at unmapped memory.
+        unsafe {
+            *((image.base as *mut u8).add(export.names_rva as usize + 2 * 4) as *mut u32) =
+                0xdead_beef;
+        }
+        assert_eq!(find_export_ordinal(image.base, &export, b"Aaa"), Some(0));
+        assert_eq!(find_export_ordinal(image.base, &export, b"Ddd"), Some(3));
+        assert_eq!(find_export_ordinal(image.base, &export, b"Eee"), Some(4));
+    }
+
     #[cfg(not(miri))]
     #[test]
     fn partially_written_export_table_is_rescanned() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         reset_repair_globals();
         let name = b"__wine_unix_call_dispatcher";
         let image = FakePeExport::partially_written(name, true);
@@ -576,7 +572,7 @@ mod tests {
     #[cfg(not(miri))]
     #[test]
     fn reused_base_is_rescanned() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         reset_repair_globals();
         // Fixed high address: kernel-chosen allocations in parallel tests
         // will not claim it between the unmap and the re-map.
@@ -596,11 +592,12 @@ mod tests {
     #[cfg(not(miri))]
     #[test]
     fn repair_leaves_an_unhooked_data_export_alone() {
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let name = b"__wine_unixlib_handle";
         let image = FakePeExport::new(name, false);
         let export = read_export_directory(image.base).expect("export directory parses");
 
-        assert!(!repair_named_export(image.base, &export, name).0);
+        assert!(!repair_named_export(image.base, &export, name));
         let mut untouched = [0u8; 8];
         assert!(read_memory(image.base + 0x500, &mut untouched));
         assert_eq!(u64::from_le_bytes(untouched), 0xdead_beef_cafe_f00d);
